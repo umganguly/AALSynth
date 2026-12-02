@@ -1,5 +1,4 @@
 import copy
-import matplotlib
 import os
 import subprocess
 import sys
@@ -13,10 +12,8 @@ from astropy                 import units     as u
 from astropy.units           import Quantity
 from astropy.coordinates     import SkyCoord
 from astropy.cosmology       import LambdaCDM
-from astropy.io              import fits
 from astropy.modeling.models import BlackBody
 from astropy.table           import Table
-from astroquery.ipac.ned     import Ned
 from multiprocessing         import Pool
 from numpy.polynomial        import chebyshev
 from scipy.interpolate       import CubicSpline
@@ -33,7 +30,6 @@ from doppler                 import calcvel,calcwave
 from hstqso                  import hstqso
 from mcgv                    import mcgv
 from ntdisk                  import ntdisk
-from readpars                import readpars
 
 class Quasar:
   def __init__(self,mypars,
@@ -59,114 +55,59 @@ class Quasar:
     print("\t" * ntabs + "Setting observer")
     self.skycoord    = SkyCoord(ra  = self.mypars.raqso,
                                 dec = self.mypars.decqso)
-    #print("\t" * ntabs + "Querying NED")
-    #result_table = Ned.query_region(self.skycoord, radius = 5 * u.arcsec)
-    #redshift_mask = result_table['Redshift Points'] == np.max(result_table['Redshift Points'])
-    #result_table[redshift_mask].pprint_all()
-    #self.mypars.zqso = result_table[redshift_mask]['Redshift'][0]
-    comove_dist = LambdaCDM(H0=70, Om0=0.3, Ode0=0.7).comoving_distance(self.mypars.zqso)
-    print("\t" * ntabs + f"Quasar redshift = {self.mypars.zqso} --> Comoving distance = {comove_dist}")
-    #lum_dist = (LambdaCDM(H0=70, Om0=0.3, Ode0=0.7).luminosity_distance(self.mypars.zqso)).to(u.cm)
-    #photometry_table = Ned.get_table(result_table[redshift_mask]['Object Name'])
-    #photo_mask = photometry_table['Frequency Mode'] == 'Broad-band measurement'
-    #self.ned_freq = photometry_table[photo_mask]['Frequency']
-    #self.ned_flux = (photometry_table[photo_mask]['Flux Density']).to(fu)
+    self.comove_dist = LambdaCDM(H0=70, Om0=0.3, Ode0=0.7).comoving_distance(self.mypars.zqso)
+    print("\t" * ntabs + f"Quasar redshift = {self.mypars.zqso} --> Comoving distance = {self.comove_dist}")
 
-    ###############################################################################
-    print("\t" * ntabs + f"Initializing disk with {self.mypars.nr} annuli from {self.mypars.rlo} to {self.mypars.rhi} rg")
-    self.mydisk = ntdisk(self.mypars,
-                         ntabs = ntabs+1)
-    self.robs =  (comove_dist * np.sin(self.mypars.inclination) / self.mydisk.rg).decompose()
-    self.zobs = self.robs / np.tan(self.mypars.inclination)
-    self.reset_observer()
-    print("\t" * (ntabs+1) + f"Observer located at (r,z) = ({self.robs}, {self.zobs}), inclination = {self.mypars.inclination}")
 
-    print("\t" * (ntabs+1) + "Calculating disk")
-    self.mydisk.makedisk(ntabs = ntabs+2)
-    print("\t" * (ntabs+1) + "Determining disk photosphere")
-    self.mydisk.photosphere(ntabs = ntabs+2)
-
-    ###############################################################################
-    print("\t" * ntabs + "Initializing corona")
-    self.mycorona = corona(self.mypars, self.mydisk)
-    self.mycorona.activate_lamppost(ntabs = ntabs+1)
-
-    ###############################################################################
-    if mypars.calcwind:
-      print("\t" * ntabs + "Initializing wind...")
-      self.mywind = mcgv(self.mydisk, 
-                         self.mycorona, 
-                         self.myatoms, 
-                         self.mypars,
-                         ntabs = ntabs+1
-                         )
-
-      Mtot_mag_grid = np.sqrt(self.mywind.MRgrid*self.mywind.MRgrid + self.mywind.MZgrid*self.mywind.MZgrid)
-      try:
-        number_density = self.mywind.ref_number_density * np.exp(self.mywind.ln_number_density)
-        tau_es = (number_density * const.sigma_T.cgs * self.mywind.DRR * self.mydisk.rg).decompose()
-        print("\t"*(ntabs+1) + f"Electron scattering optical depth range: {np.min(tau_es)} to {np.max(tau_es)}")
-
-        which_cells = self.mywind.boundary_mask
-        print("\t"*(ntabs+1) + f"cells with boundary mask: {np.sum(which_cells)}")
-        if np.sum(which_cells) > 0:
-          which_cells = self.mywind.boundary_mask & (Mtot_mag_grid == 0)
-          print("\t"*(ntabs+1) + f"cells with boundary mask + M=0: {np.sum(which_cells)}")
-          if np.sum(which_cells) > 0:
-            which_cells = self.mywind.boundary_mask & (Mtot_mag_grid == 0)  & (number_density.to(u.cm**-3).value >= 9.0e-6)
-            print("\t"*(ntabs+1) + f"cells with boundary mask + M=0 + 9.0e-6 < n[cm-3]: {np.sum(which_cells)}")
-            if np.sum(which_cells) > 0:
-              which_cells = self.mywind.boundary_mask & (Mtot_mag_grid == 0)  & (number_density.to(u.cm**-3).value >= 9.0e-6) & \
-                (number_density.to(u.cm**-3).value < 1.0e+15)
-              print("\t"*(ntabs+1) + f"cells with boundary mask + M=0 + 9.0e-6 < n[cm-3] < 1.0e+15: {np.sum(which_cells)}")
-              if np.sum(which_cells) > 0 and np.min(tau_es) < 0.7:
-                which_cells = self.mywind.boundary_mask & (Mtot_mag_grid == 0)  & (number_density.to(u.cm**-3).value >= 9.0e-6) & \
-                  (number_density.to(u.cm**-3).value < 1.0e+15) & (tau_es < 0.7)
-                print("\t"*(ntabs+1) + f"cells with boundary mask + M=0 + 9.0e-6 < n[cm-3] < 1.0e+15 + tau_es < 0.7: {np.sum(which_cells)}")
-
-      except:
-        print(f"tau_es = {self.mywind.ref_number_density * np.exp(self.mywind.ln_number_density)} * {const.sigma_T.cgs} * {self.mywind.DRR * self.mydisk.rg}")
-        input("pause")
-
-      if np.sum(which_cells) > 0:
-        t1 = tm.time() * u.s
-        print("\t" * (ntabs+1) + f"Calculating force multipliers for {np.sum(which_cells)} cells")
-        self._wnd_force_multiplier_cylindrical(which_cells,
-                                                ntabs = ntabs+2)
-        Mtot_mag_grid = np.sqrt(self.mywind.MRgrid*self.mywind.MRgrid + self.mywind.MZgrid*self.mywind.MZgrid)
-        which_cells2 = self.mywind.boundary_mask & (Mtot_mag_grid == 0)
-        print("\t" * (ntabs+1) + f"Setting force multipliers to unity in the radial driection for {np.sum(which_cells2)} cells")
-        self.mywind.MRgrid[which_cells2] = self.mywind.RR[which_cells2] / np.sqrt(self.mywind.RR[which_cells2]**2 + self.mywind.ZZ[which_cells2]**2)
-        self.mywind.MZgrid[which_cells2] = self.mywind.ZZ[which_cells2] / np.sqrt(self.mywind.RR[which_cells2]**2 + self.mywind.ZZ[which_cells2]**2)
-
-      self._wnd_solve_euler_cylindrical(dtime = 10.0 * u.s,
-                                        mindt =  1.0 * u.s,
-                                        vres = 0.5 * const.c.to(u.km/u.s),
-                                        minr_rg = 10.0,
-                                        plotstream=True,
-                                        ntabs = ntabs+1
-                                        )
-      #  .
-      #  .
-      #  .
-    else:
-      self.mywind = None
-
-    ###############################################################################
-    if mypars.calcabscl:
+  #######################################################################################
+  def initialize_clouds(self,
+                        ntabs = 0
+                       ):
       print("\t" * ntabs + "Initializing absorbing clouds")
       self.reset_observer()
       self.cloud_filename = self.mypars.datapath + self.mypars.abscloudfile
       print("\t" * ntabs + f"\tLooking for {self.cloud_filename}")
       if os.path.exists(self.cloud_filename):
         print("\t" * ntabs + f"\t\tFound it!")
-        self.clouds = self._abs_read_clouds(mypars,
+        self.clouds = self._abs_read_clouds(self.mypars,
                                             ntabs = ntabs+1)
-      else:
-        self.clouds = None
-      self.bestfit = None
-    else:
-      self.clouds = None
+
+  #######################################################################################
+  def initialize_corona(self,
+                        ntabs = 0
+                       ):
+    print("\t" * ntabs + "Initializing corona")
+    try:
+      self.mycorona = corona(self.mypars, self.mydisk)
+    except AttributeError:
+      print("\t" * ntabs + "Failed to initialize the corona. Did you forget to make a disk first?")
+
+  #######################################################################################
+  def initialize_disk(self,
+                      ntabs = 0
+                      ):
+    print("\t" * ntabs + f"Initializing disk with {self.mypars.nr} annuli from {self.mypars.rlo} to {self.mypars.rhi} rg")
+    self.mydisk = ntdisk(self.mypars,
+                         ntabs = ntabs+1)
+    self.robs =  (self.comove_dist * np.sin(self.mypars.inclination) / self.mydisk.rg).decompose()
+    self.zobs = self.robs / np.tan(self.mypars.inclination)
+    self.reset_observer()
+    print("\t" * (ntabs+1) + f"Observer located at (r,z) = ({self.robs}, {self.zobs}), inclination = {self.mypars.inclination}")
+
+  #######################################################################################
+  def initialize_wind(self,
+                      ntabs = 0
+                      ):
+    print("\t" * ntabs + "Initializing wind...")
+    try:
+      self.mywind = mcgv(self.mydisk, 
+                          self.mycorona, 
+                          self.myatoms, 
+                          self.mypars,
+                          ntabs = ntabs+1
+                          )
+    except AttributeError:
+      print("\t" * ntabs + "Failed to initialize wind. Did you forget to make a disk and a corona first?")
 
   #######################################################################################
   def _abs_all_optical_depth(self,
@@ -1473,7 +1414,6 @@ class Quasar:
   #######################################################################################
   def _wnd_force_multiplier_cylindrical(self,
                             which_grid_cells,
-                            dtime = 0.0 * u.s,
                             ntabs = 0
                             ):
     bm          =        self.mywind.boundary_mask[    which_grid_cells].ravel()
@@ -1511,7 +1451,6 @@ class Quasar:
                   )
       for res in pbar:
             self.mywind.update_fm(res, 
-                                  dtime=dtime,
                                   ntabs = ntabs+1
                                   )
             rcell_vec_cdx,MR_grid_cdx,MZ_grid_cdx,temperature_cdx,ionization_parameter_cdx,column_density_table_cdx = res
@@ -1639,6 +1578,7 @@ class Quasar:
                                                                       frequency.to(u.eV, equivalencies=u.spectral()),
                                                                       ntabs = ntabs+1
                                                                       )
+        #print("\t" * ntabs + f"rcell = {rcell_vec}  Annulus: {rdx} / {self._wnd_fm_gaussleg_nr}  Shield times: {self.mywind.shield_timer_0} / {self.mywind.shield_timer_1} / {self.mywind.shield_timer_2} ")
 
         fluxrtnu *= np.exp(-shield_optical_depth)
 
@@ -1816,18 +1756,13 @@ class Quasar:
   #######################################################################################
   def _wnd_callback(self,
                     res,
-                    ntabs = 0
+                    ntabs = 0,
                     ):
     ln_number_density, u = self.mywind._EULER_unpack_vector(res.x)
     dummy_u = np.copy(self.mywind.u)
     self.mywind.u = u # Who me?
     plt.clf()
-    self.mywind.plot_grid(self.mywind.ref_number_density * np.exp(ln_number_density),
-                          -31.0 * u.s,
-                          0.0 * u.s,
-                          0.0 * u.s,
-                          0.0 * u.s,
-                          self.mywind.boundary_mask,
+    self.mywind.plot_grid(self.mywind.boundary_mask,
                           plotstream = True,
                           ntabs = ntabs + 1
                           )
@@ -1836,10 +1771,6 @@ class Quasar:
 
   #######################################################################################
   def _wnd_solve_euler_cylindrical(self,
-                                   dtime = 10.0 * u.s, 
-                                   mindt = 1.0e-10 * u.s, 
-                                   vres = 2000.0 * (u.km/u.s), 
-                                   minr_rg = 100.0, 
                                    plotstream=False, 
                                    ntabs = 0
                                    ):
@@ -1851,20 +1782,11 @@ class Quasar:
     if plotstream:
       plt.ion()
       plt.clf()
-      self.mywind.plot_grid(const.u * self.mywind.ref_number_density * np.exp(self.mywind.ln_number_density),
-                            -31.0 * u.s,
-                            0.0 * u.s,
-                            0.0 * u.s,
-                            0.0 * u.s,
-                            self.mywind.boundary_mask,
+      self.mywind.plot_grid(self.mywind.boundary_mask,
                             plotstream = plotstream,
                             ntabs = ntabs+1
                             )
       plt.pause(1.0)
-
-    t0         = tm.time() * u.s
-    titeration = tm.time() * u.s
-    tplt       = tm.time() * u.s
 
     print("\t" * ntabs + 'Beginning hydrodynamics simulation...')
     print("\t" * (ntabs+1) + f"Size of packed array: {self.mywind._EULER_pack_vector(self.mywind.ln_number_density,
@@ -1872,53 +1794,21 @@ class Quasar:
                                                                                      ntabs = ntabs+1
                                                                                     ).size}")
     print("\t" * (ntabs+1) + f"Max size for machine: {sys.maxsize}")
-    done = False
-    time_out_nit = 0
-    n_time_out = 0
-    while not done:
-      # Want to pack the density and velocity components into a vector to be input into scipy's least_squares routine
-      # The function to be fit will be the residuals
-      old_number_density = self.mywind.ref_number_density * np.exp(self.mywind.ln_number_density)
-      with Pool(processes=self.mypars.nproc) as pool:
-        res = least_squares(self.mywind._EULER_cylindrical_wrapper,
-                            self.mywind._EULER_pack_vector(self.mywind.ln_number_density,
-                                                          self.mywind.u,
-                                                          ntabs = ntabs+1
-                                                          ),
-                            method = 'trf',
-                            verbose = 2,
-                            callback = self._wnd_callback,
-                            workers = pool.map
-                          )
-      if res.success:
-        self.mywind.ln_number_density, self.u = self.mywind._EULER_unpack_vector(res.x)
-        self.mywind.plot_grid(self.mywind.ref_number_density * np.exp(self.mywind.ln_number_density),
-                              tplt,
-                              t0,
-                              t1,
-                              dtime,
-                              self.mywind.boundary_mask,
-                              plotstream = plotstream,
-                              time_out_nit = time_out_nit,
-                              ntabs = ntabs + 1
-                             )
+    # Want to pack the density and velocity components into a vector to be input into scipy's least_squares routine
+    # The function to be fit will be the residuals
+    with Pool(processes=self.mypars.nproc) as pool:
+      res = least_squares(self.mywind._EULER_cylindrical_wrapper,
+                          self.mywind._EULER_pack_vector(self.mywind.ln_number_density,
+                                                        self.mywind.u,
+                                                        ntabs = ntabs+1
+                                                        ),
+                          method = 'trf',
+                          verbose = 2,
+                          callback = self._wnd_callback,
+                          workers = pool.map
+                        )
 
-      new_number_density = self.mywind.ref_number_density * np.exp(self.mywind.ln_number_density)
-      fm_update_mask = np.fabs(new_number_density / (old_number_density + sys.float_info.epsilon) - 1) > 0.1
-      if np.any(fm_update_mask):
-        print("\t" * (ntabs+1) + f"Calculating force multipliers for {np.sum(fm_update_mask)} cells")
-        self._wnd_force_multiplier_cylindrical(fm_update_mask,
-                                               ntabs = ntabs + 2
-                                               )
-      else:
-        done = True
-
-      if done or (tm.time() * u.s - t0 > 300. * u.s):
-          self.mywind.write_wind()
-          t0 = tm.time() * u.s
-      else:
-        print("I ain't got no cells in the boudnary to evolve!")
-
+    return res
 
       #############################################################################################################
       # REWRITING ALL OF THIS....
