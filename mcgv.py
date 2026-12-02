@@ -239,6 +239,10 @@ class mcgv:
             print("\t" * ntabs + "Writing initial wind")
             self.write_wind()
 
+        self.shield_timer_0 = 0 * u.s
+        self.shield_timer_1 = 0 * u.s
+        self.shield_timer_2 = 0 * u.s
+
         print("\t" * ntabs + "Initializing grid plot...")
         plt.gcf()
         if not plt.isinteractive():
@@ -246,12 +250,7 @@ class mcgv:
             plt.ion()
         plt.clf()
         plt.pause(5)
-        self.plot_grid(self.ref_number_density * np.exp(self.ln_number_density) * const.u,
-                       -31.0 * u.s,
-                       0.0 * u.s,
-                       0.0 * u.s,
-                       0.0 * u.s,
-                       np.ones(self.RR.shape, dtype="bool"),
+        self.plot_grid(np.ones(self.RR.shape, dtype="bool"),
                        plotstream = True,
                        ntabs = ntabs+1
                        )
@@ -589,14 +588,8 @@ class mcgv:
 
     ######################################################
     def plot_grid(self,
-                  rho_tmp,
-                  tplt,
-                  t0,
-                  t1,
-                  dtime,
                   euler_boundary_mask,
                   plotstream = False,
-                  time_out_nit = 0,
                   ntabs = 0
                   ):
         mdu = u.g / u.cm**3
@@ -615,7 +608,7 @@ class mcgv:
         logMR = np.log10(np.fabs(self.MRgrid[:-1,:-1]) + sys.float_info.epsilon)
         logMZ = np.log10(np.fabs(self.MZgrid[:-1,:-1]) + sys.float_info.epsilon)
 
-        if (tm.time() * u.s - tplt > 30 * u.s) and plotstream:
+        if plotstream:
             fig = plt.gcf()
             fig.clf()
             for (pnum,title,colarr) in [( 1, r'$v_R$/c',                                            v_R_val),
@@ -636,18 +629,11 @@ class mcgv:
                                 )
             fig.tight_layout()
 
-        pltstr  = f' Simulated time: {self._mcgv_time(self.tottime):e} \n Time step: {self._mcgv_time(dtime):e} \n'
-        pltstr += f' Time since last write/plot: {self._mcgv_timer(t0):.0f}/{self._mcgv_timer(tplt):.0f}\n'
-        pltstr += f' Run time: {self._mcgv_timer(t1)} \n'
-
-        pltstr +=  r'$\Delta\rho/\rho$ range: '
-
-        pltstr += f' Number of simulated cells: {np.sum(self.boundary_mask)} ({time_out_nit})'
-        titeration = tm.time() * u.s
+        pltstr  = f' Number of simulated cells: {np.sum(self.boundary_mask)} \n'
+        pltstr += f' Shield times: {self.shield_timer_0} / {self.shield_timer_1} / {self.shield_timer_2}'
         if plotstream:
           plt.annotate(pltstr,(0.7,0.02),xycoords='figure fraction',fontsize=14,color='w',backgroundcolor='b')
           plt.pause(1)
-
 
     ######################################################
     def plot_panel(self,
@@ -778,21 +764,15 @@ class mcgv:
         self.ln_number_density = np.log(number_density / self.ref_number_density)
 
     ######################################################
-    # Need to use R_vec to extract cells that are intercepted and determine optical depth attentuating the X-rays
-    # A = self.mycorona_position_vec + a x R_vec (a = 0..1) parameterizes the sightline
-    # D = A - rcell_vecs = vector from rcell_vecs to a point on A
-    # Want a that minimizes the magnitude of D:
-    # D^2 = (A - rcell_vecs)*(A - rcell_vecs) = A*A + rcell_vecs*rcell_vecs - 2 A * rcell_vecs
-    #     = self.mycorona_position_vec*self.mycorona_position_vec + a^2 x R_vec*R_vec + 2 a self.mycorona_position_vec*R_vec 
-    #                                       + rcell_vecs*rcell_vecs - 2 self.mycorona_position_vec*rcell_vecs - 2 a x R_vec*rcell_vecs
-    # 2D (dD/da) = 2a R_vec*R_vec + 2 self.mycorona_position_vec*R_vec - 2 R_vec*rcell_vecs = 0 to minimize
-    # a = (rcell_vecs - self.mycorona_position_vec) * R_vec  / (R_vec * R_vec)
+    # Wapper for shield_optical_depth to do multiple sightlines from a disk annulus
     def shield_optical_depth_v2(self,
-                                rdisk_vecs, # should be shape (3,nphi)   photon origin
+                                rdisk_vecs, # should be shape (3,n_sightlines)   photon origin
                                 rcell_vec,   # should be shape (3,)     photon destination
                                 energy,
                                 ntabs = 0
                                 ):
+        t0 = tm.time() * u.s
+
         try:
             n_sightlines = rdisk_vecs.shape[1]
         except:
@@ -800,56 +780,20 @@ class mcgv:
 
         R_vecs = rcell_vec[:,None] - rdisk_vecs # (3,n_sightlines)
 
-        # shapes:            (3,nr,nz)               (3,n_sightlines)
-       #gg = self.rcell_vecs[:,:,:,None] - rdisk_vecs[:,None,None,:]                                        # (3,nr,nz,n_sightlines)
-       #a = np.sum(gg * R_vecs[:,None,None,:], axis=0 ) / np.sum(R_vecs * R_vecs, axis=0)[None,None,:]      # (  nr,nz,n_sightlines)
-       #D = rdisk_vecs[:,None,None,:] + a[None,:,:,:] * R_vecs[:,None,None,:] - self.rcell_vecs[:,:,:,None] # (3,nr,nz,n_sightlines)
-       #Dmag = np.sqrt(np.sum( D * D, axis=0))                                                              # (  nr,nz,n_sightlines)
-
         shield_optical_depth = np.zeros((energy.size, n_sightlines))
         for sdx in range(n_sightlines):
-
-            # shapes:          (3,nr,nz)               (3,n_sightlines)
-            gg = self.rcell_vecs[:,:,:] - rdisk_vecs[:,None,None,sdx]                                           # (3,nr,nz)
-            a = np.sum(gg * R_vecs[:,None,None,sdx], axis=0 ) / np.sum(R_vecs * R_vecs, axis=0)[None,None,sdx]      # (  nr,nz)
-            D = rdisk_vecs[:,None,None,sdx] + a[None,:,:] * R_vecs[:,None,None,sdx] - self.rcell_vecs[:,:,:] # (3,nr,nz)
-            Dmag = np.sqrt(np.sum( D * D, axis=0))                                                              # (  nr,nz)
-
-            #              |         "along" sightline         |
-           #shield_cells = (a[:,:,sdx] > 0) & (a[:,:,sdx] < 1) & (Dmag[:,:,sdx] < self.DRR / self.mydisk.rg)
-            #                                                  | intersecting sightline                    |
-            #              |         "along" sightline |
-            shield_cells = (a[:,:] > 0) & (a[:,:] < 1) & (Dmag[:,:] < self.DRR)
-            #                                          | intersecting sightline                    |
+            shield_cells = self.shield_poke_sightline(rdisk_vecs[:,sdx],
+                                                      R_vecs[:,sdx],
+                                                      ntabs = 0
+                                                     )
 
             if np.sum(shield_cells) > 0:
-                for shield_cell_column_densities in self.column_density_table_grid[shield_cells,:]:
-                    if np.any(shield_cell_column_densities > 0):
-                        which_ions = shield_cell_column_densities > 0
+                shield_optical_depth[:,sdx] = self.shield_optical_depth(shield_cells,
+                                                                        energy,
+                                                                        ntabs = ntabs + 1
+                                                                        )
 
-                        big_energy = np.broadcast_to(energy.to(u.eV).value, (np.sum(which_ions), energy.size)) * u.eV
-                        energy_mask = (big_energy > self.myatoms.photo_E_th[which_ions,None]) & (big_energy < self.myatoms.photo_E_max[which_ions,None])
-
-                        if np.any(energy_mask):
-                            big_x  = np.zeros(big_energy.shape)
-                            big_y  = np.zeros(big_energy.shape)
-                            big_aa = np.zeros(big_energy.shape)
-                            big_bb = np.zeros(big_energy.shape)
-                            big_cc = np.zeros(big_energy.shape)
-
-                            big_x[energy_mask] = (big_energy / (self.myatoms.photo_E_0[which_ions,None] - self.myatoms.photo_y_0[which_ions,None]))[energy_mask]
-                            big_y[energy_mask] = (np.sqrt(big_x**2 + self.myatoms.photo_y_w[which_ions,None]**2))[energy_mask]
-
-                            big_aa[energy_mask] = ((big_x-1)**2 + self.myatoms.photo_y_w[which_ions,None]**2)[energy_mask]
-                            big_bb[energy_mask] = (np.power(big_y+1.0e-30, 0.5*(self.myatoms.photo_p[which_ions,None]-11)))[energy_mask]
-                            big_cc[energy_mask] = (np.power(1 + np.sqrt(big_y / self.myatoms.photo_y_a[which_ions,None]), self.myatoms.photo_p[which_ions,None]))[energy_mask]
-
-                            big_cross_section = np.zeros(big_energy.shape)
-                            big_cross_section[energy_mask] = (self.myatoms.photo_sig_0[which_ions,None] * big_aa * big_bb * big_cc)[energy_mask]
-
-                            big_optical_depth = (big_cross_section * shield_cell_column_densities[which_ions,None]).decompose().value
-
-                            shield_optical_depth[:,sdx] += np.sum(big_optical_depth, axis=0)
+        self.shield_timer_0 += tm.time() * u.s - t0
 
         return shield_optical_depth
 
@@ -859,37 +803,16 @@ class mcgv:
                              energy,
                              ntabs = 0
                              ):
+        t0 = tm.time() * u.s
         shield_optical_depth = np.zeros(energy.shape)
 
         for shield_cell_column_densities in self.column_density_table_grid[shield_cells,:]:
-
             if np.any(shield_cell_column_densities > 0):
-                which_ions = shield_cell_column_densities > 0
+                shield_optical_depth += self.myatoms.bound_free_optical_depth(energy,
+                                                                              shield_cell_column_densities
+                                                                             )
 
-                big_energy = np.broadcast_to(energy.to(u.eV).value, (np.sum(which_ions), energy.size)) * u.eV
-                energy_mask = (big_energy > self.myatoms.photo_E_th[which_ions,None]) & (big_energy < self.myatoms.photo_E_max[which_ions,None])
-               #energy_mask = (energy[None,:]] > self.myatoms.photo_E_th[which_ions,None]) & (energy[None,:] < self.myatoms.photo_E_max[which_ions,None])
-
-                if np.any(energy_mask):
-                    big_x  = np.zeros(big_energy.shape)
-                    big_y  = np.zeros(big_energy.shape)
-                    big_aa = np.zeros(big_energy.shape)
-                    big_bb = np.zeros(big_energy.shape)
-                    big_cc = np.zeros(big_energy.shape)
-
-                    big_x[energy_mask] = (big_energy / (self.myatoms.photo_E_0[which_ions,None] - self.myatoms.photo_y_0[which_ions,None]))[energy_mask]
-                    big_y[energy_mask] = (np.sqrt(big_x**2 + self.myatoms.photo_y_w[which_ions,None]**2))[energy_mask]
-
-                    big_aa[energy_mask] = ((big_x-1)**2 + self.myatoms.photo_y_w[which_ions,None]**2)[energy_mask]
-                    big_bb[energy_mask] = (np.power(big_y+1.0e-30, 0.5*(self.myatoms.photo_p[which_ions,None]-11)))[energy_mask]
-                    big_cc[energy_mask] = (np.power(1 + np.sqrt(big_y / self.myatoms.photo_y_a[which_ions,None]), self.myatoms.photo_p[which_ions,None]))[energy_mask]
-
-                    big_cross_section = np.zeros(big_energy.shape)
-                    big_cross_section[energy_mask] = (self.myatoms.photo_sig_0[which_ions,None] * big_aa * big_bb * big_cc)[energy_mask]
-
-                    big_optical_depth = (big_cross_section * shield_cell_column_densities[which_ions,None]).decompose().value
-
-                    shield_optical_depth += np.sum(big_optical_depth, axis=0)
+        self.shield_timer_1 += tm.time() * u.s - t0
 
         return shield_optical_depth
 
@@ -908,22 +831,23 @@ class mcgv:
                               R_vec,
                               ntabs = 0
                               ):
+        t0 = tm.time() * u.s
         gg = self.rcell_vecs - rorigin_vec[:,None,None]
         a = np.sum(gg * R_vec[:,None,None], axis=0 ) / np.sum(R_vec * R_vec)
         D = rorigin_vec[:,None,None] + a * R_vec[:,None,None] - self.rcell_vecs
         Dmag = np.sqrt(np.sum( D * D, axis=0))
 
-        #                             | "along" sightline |
-       #shield_cells = self.in_shield & (a > 0) & (a < 1) & (Dmag < self.DRR / self.mydisk.rg)
-        shield_cells =                  (a > 0) & (a < 1) & (Dmag < self.DRR)
-        #                                                 | intersecting sightline
+        #             | "along" sightline |
+        shield_cells = (a > 0) & (a < 1)  & (Dmag < self.DRR)
+        #                                 | intersecting sightline
+
+        self.shield_timer_2 += tm.time() * u.s - t0
 
         return shield_cells
 
     ######################################################
     def update_fm(self,
                   result,
-                  dtime = 0.0 * u.s,
                   ntabs = 0
                   ):
 
@@ -943,12 +867,7 @@ class mcgv:
 
         if self._update_iteration % self.mypars.nproc == 0:
             plt.clf()
-            self.plot_grid(const.u * self.ref_number_density * np.exp(self.ln_number_density),
-                           -31.0 * u.s,
-                           0.0 * u.s,
-                           0.0 * u.s,
-                           dtime,
-                           np.ones(self.RR.shape, dtype="bool"),
+            self.plot_grid(np.ones(self.RR.shape, dtype="bool"),
                            plotstream = True,
                            ntabs = ntabs+1
                            )

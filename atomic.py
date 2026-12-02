@@ -50,25 +50,17 @@ from astropy.modeling.functional_models import Voigt1D
 #        Return: String with ocrresponding Roman numberal (for spectroscopist notation)
 #
 ###############################################################################################
-#    def tauion:
-#        Input wave = wavelength array (Angstroms)
-#              anum = Atomic number
-#              ion  = Ion stage
-#              tau0 = Opitcal depths at line center
-#              b    = b-parameters (typcally thermal broadening, km/s)
-#              v    = cloud velocities (km/s)
-#        Return: line optical depth array of shape (wave.size,nabs) where nabs is the number of clouds
-#
-###############################################################################################
 
 class atomic:
     ###############################################################################################
 
-    def __init__(self,basedir,
+    def __init__(self,
+                 basedir,
                  wlo,
                  whi,
                  minlox=8.5,
-                 ntabs = 0):
+                 ntabs = 0
+                 ):
         datfile = "atoms4.dat"
         self.minlox = minlox
         if (os.path.exists(basedir+"/"+datfile)):
@@ -140,16 +132,9 @@ class atomic:
             print("\t" * ntabs + basedir+'/'+datfile," does not exist")
 
     ###############################################################################################
-    def getspecies(self,
-                   anum,
-                   ion,
-                   ntabs = 0
-                   ):
-        return np.extract((self.anum == anum) & (self.ion == ion), range(self.anum.size))
-
-    ###############################################################################################
-
-    def atomstr(self,anum):
+    def atomstr(self,
+                anum
+                ):
       if anum == 1:
         return 'H'
       elif anum == 2:
@@ -213,25 +198,89 @@ class atomic:
       else:
         return 'nope'
 
-    def ionstr(self,inum):
-        if inum == 1:
-            return 'I'
-        elif inum == 2:
-            return 'II'
-        elif inum == 3:
-            return 'III'
-        elif inum == 4:
-            return 'IV'
-        elif inum == 5:
-            return 'V'
-        elif inum == 6:
-            return 'VI'
-        else:
-            return 'nope'
+    ###############################################################################################
+    def bound_free_optical_depth(self,
+                                 energy,
+                                 column_densities
+                                 ):
+      # Assumes energy and column_densities are 1D Astropy quantities.
+      which_ions = column_densities > 0
+      ion_idx = np.flatnonzero(which_ions)
+
+      # Convert units once, outside the numerical calculations.
+      E = energy.to_value(u.eV)
+      E_th = self.photo_E_th[ion_idx].to_value(u.eV)
+      E_max = self.photo_E_max[ion_idx].to_value(u.eV)
+
+
+      big_optical_depth = np.zeros((ion_idx.size, E.size), dtype=float)
+
+      energy_mask = (
+          (E[None, :] > E_th[:, None])
+          & (E[None, :] < E_max[:, None])
+      )
+
+      # Indices of valid ion-energy pairs.
+      i, j = np.nonzero(energy_mask)
+
+      if i.size:
+        E_0 = self.photo_E_0[ion_idx].to_value(u.eV)
+        y_0 = np.asarray(self.photo_y_0[ion_idx])
+        y_1 = np.asarray(self.photo_y_1[ion_idx])
+
+
+        # These fit parameters are assumed dimensionless.
+        y_w = np.asarray(self.photo_y_w[ion_idx])
+        y_a = np.asarray(self.photo_y_a[ion_idx])
+        p = np.asarray(self.photo_p[ion_idx])
+
+        # Area × inverse area gives dimensionless optical depth.
+        normalization = (
+            self.photo_sig_0[ion_idx].to_value(u.cm**2)
+            * column_densities[ion_idx].to_value(u.cm**-2)
+        )
+
+        # All calculations below operate on valid pairs only.
+        x = E[j] / E_0[i] - y_0[i]
+        y = np.sqrt(x * x + y_1[i]**2)
+
+        aa = (x - 1.0)**2 + y_w[i]**2
+        bb = (y + 1.0e-30)**(0.5 * (p[i] - 11.0))
+        cc = (1.0 + np.sqrt(y / y_a[i]))**(-p[i])
+
+        big_optical_depth[i, j] = normalization[i] * aa * bb * cc
+
+
+      #which_ions = column_densities > 0
+      #big_energy = np.broadcast_to(energy.to(u.eV).value, (np.sum(which_ions), energy.size)) * u.eV
+      #energy_mask = (big_energy > self.photo_E_th[which_ions,None]) & (big_energy < self.photo_E_max[which_ions,None])
+
+      #big_optical_depth = np.zeros(big_energy.shape)
+      #if np.any(energy_mask):
+      #    big_x  = np.zeros(big_energy.shape)
+      #    big_y  = np.zeros(big_energy.shape)
+      #    big_aa = np.zeros(big_energy.shape)
+      #    big_bb = np.zeros(big_energy.shape)
+      #    big_cc = np.zeros(big_energy.shape)
+
+      #    big_x[energy_mask] = ((big_energy / self.photo_E_0[which_ions,None]) - self.photo_y_0[which_ions,None])[energy_mask]
+      #    big_y[energy_mask] = (np.sqrt(big_x**2 + self.photo_y_w[which_ions,None]**2))[energy_mask]
+
+      #    big_aa[energy_mask] = ((big_x-1)**2 + self.photo_y_w[which_ions,None]**2)[energy_mask]
+      #    big_bb[energy_mask] = (np.power(big_y+1.0e-30, 0.5*(self.photo_p[which_ions,None]-11)))[energy_mask]
+      #    big_cc[energy_mask] = (np.power(1 + np.sqrt(big_y / self.photo_y_a[which_ions,None]), self.photo_p[which_ions,None]))[energy_mask]
+
+      #    big_cross_section = np.zeros(big_energy.shape)
+      #    big_cross_section[energy_mask] = (self.photo_sig_0[which_ions,None] * big_aa * big_bb * big_cc)[energy_mask]
+
+      #    big_optical_depth = (big_cross_section * column_densities[which_ions,None]).decompose().value
+
+      return np.sum(big_optical_depth, axis=0)
 
     ###############################################################################################
-
-    def cloudyelem(self,anum):
+    def cloudyelem(self,
+                   anum
+                   ):
       if anum == 1:
         return (  "hydrogen", "hydr")
       elif anum == 2:
@@ -294,6 +343,33 @@ class atomic:
         return (      "zinc", "zinc")
       else:
         return (    "nuh-uh", "nope")
+
+    ###############################################################################################
+    def getspecies(self,
+                   anum,
+                   ion,
+                   ntabs = 0
+                   ):
+        return np.extract((self.anum == anum) & (self.ion == ion), range(self.anum.size))
+
+    ###############################################################################################
+    def ionstr(self,
+               inum
+               ):
+        if inum == 1:
+            return 'I'
+        elif inum == 2:
+            return 'II'
+        elif inum == 3:
+            return 'III'
+        elif inum == 4:
+            return 'IV'
+        elif inum == 5:
+            return 'V'
+        elif inum == 6:
+            return 'VI'
+        else:
+            return 'nope'
 
 ###############################################################################################
 
